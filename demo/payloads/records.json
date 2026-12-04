@@ -1,0 +1,12 @@
+{
+  "year": 2024,
+  "records": [
+    {"paper_id": "P1", "author_id": "A", "inst_raw": "清华大学生命学院"},
+    {"paper_id": "P1", "author_id": "B", "inst_raw": "北京大学医学部"},
+
+    {"paper_id": "P2", "author_id": "A", "inst_raw": "清华大学生命学院"},
+    {"paper_id": "P2", "author_id": "B", "inst_raw": "北京大学医学部"},
+    {"paper_id": "P2", "author_id": "B", "inst_raw": "首都儿研所"},
+    {"paper_id": "P2", "author_id": "B", "inst_raw": "合作实验室"}
+  ]
+}
