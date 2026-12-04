@@ -10,13 +10,33 @@
    - 无对照时标准名就用原名。
    因此作者 A 对机构 I 贡献 1 / (作者数 * A 的去重机构数)。
 4. 论文内按机构汇总，得到该论文各机构的精确份额（分数已约分）。
+
+核算依据（basis）
+-----------------
+每次全量/增量核算都会把“当时是怎么分的”逐作者快照落库：
+- 每个机构原名当时归到了哪个标准机构（paper_basis_raws）；
+- 归并去重后作者对每个机构的精确份额（paper_basis_shares）。
+依据与份额同版本、同事务写入，之后不再随题录/别名变化而改变。
 """
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass, field
 from fractions import Fraction
 import sqlite3
 from typing import Iterable
+
+
+@dataclass
+class PaperComputation:
+    """单篇论文一次核算的完整结果与依据明细。"""
+
+    paper_id: str
+    authors: list[str]                                  # 去重后有序作者号
+    author_insts: dict[str, list[str]]                  # 作者 -> 去重后标准机构
+    author_raws: list[tuple[str, str, str]]             # (作者, 机构原名, 当时归到的标准名)
+    shares: dict[tuple[str, str], Fraction]             # (作者, 标准机构) -> 精确份额
+    totals: dict[str, Fraction] = field(default_factory=dict)  # 论文按机构汇总份额
 
 
 def load_alias_map(conn: sqlite3.Connection) -> dict[str, str]:
@@ -30,33 +50,62 @@ def _canonical(raw: str, alias_map: dict[str, str]) -> str:
     return alias_map.get(raw, raw)
 
 
+def compute_paper(
+    paper_id: str,
+    triples: Iterable[tuple[str, str]],
+    alias_map: dict[str, str],
+) -> PaperComputation:
+    """计算单篇论文份额，并保留逐作者的核算依据明细。"""
+    author_raws: dict[str, set[str]] = defaultdict(set)
+    author_insts: dict[str, set[str]] = defaultdict(set)
+    raw_canonical: dict[str, str] = {}
+    for author_id, inst_raw in triples:
+        std = _canonical(inst_raw, alias_map)
+        author_raws[author_id].add(inst_raw)
+        author_insts[author_id].add(std)
+        raw_canonical[inst_raw] = std
+
+    if not author_insts:
+        return PaperComputation(paper_id, [], {}, [], {}, {})
+
+    authors = sorted(author_insts)
+    per_author = Fraction(1, len(authors))  # 每位作者所得
+    totals: dict[str, Fraction] = defaultdict(Fraction)
+    shares: dict[tuple[str, str], Fraction] = {}
+    dedup_insts: dict[str, list[str]] = {}
+    raw_rows: list[tuple[str, str, str]] = []
+
+    for author_id in authors:
+        insts = sorted(author_insts[author_id])
+        dedup_insts[author_id] = insts
+        per_inst = per_author / len(insts)
+        for inst in insts:
+            shares[(author_id, inst)] = per_inst
+            totals[inst] += per_inst
+        for raw in sorted(author_raws[author_id]):
+            raw_rows.append((author_id, raw, raw_canonical[raw]))
+
+    return PaperComputation(
+        paper_id=paper_id,
+        authors=authors,
+        author_insts=dedup_insts,
+        author_raws=raw_rows,
+        shares=shares,
+        totals=dict(totals),
+    )
+
+
 def calculate_paper(
     paper_id: str,
     triples: Iterable[tuple[str, str]],
     alias_map: dict[str, str],
 ) -> dict[str, Fraction]:
-    """计算单篇论文各归并机构的份额。
+    """计算单篇论文各归并机构的份额（保留旧接口，内部走 compute_paper）。
 
     triples: (author_id, inst_raw) 可重复（题录允许同一作者机构出现多行，
              由主键去重；同一机构原名重复也不影响结果）。
     """
-    # author_id -> 去重后的标准机构集合
-    author_insts: dict[str, set[str]] = defaultdict(set)
-    for author_id, inst_raw in triples:
-        author_insts[author_id].add(_canonical(inst_raw, alias_map))
-
-    if not author_insts:
-        return {}
-
-    authors = list(author_insts.keys())
-    per_author = Fraction(1, len(authors))  # 每位作者所得
-    totals: dict[str, Fraction] = defaultdict(Fraction)
-    for author_id in authors:
-        insts = author_insts[author_id]
-        per_inst = per_author / len(insts)
-        for inst in insts:
-            totals[inst] += per_inst
-    return dict(totals)
+    return compute_paper(paper_id, triples, alias_map).totals
 
 
 def load_paper_triples(
@@ -98,14 +147,18 @@ def create_version(
     conn: sqlite3.Connection,
     kind: str,
     note: str,
-    entries: dict[str, dict[str, Fraction]],
+    computations: dict[str, PaperComputation],
     paper_years: dict[str, int],
 ) -> int:
-    """写入一个不可变版本并返回 version_id。调用方负责事务。"""
+    """写入一个不可变版本（份额 + 核算依据）并返回 version_id。
+
+    份额表与两张依据表在同一事务内写入；任一写入失败由调用方整体回滚，
+    别名更正与年报发布都不会生效。调用方负责事务。
+    """
     cur = conn.execute(
         "INSERT INTO versions(kind, year, created_at, paper_count, note) "
         "VALUES (?, NULL, datetime('now'), ?, ?)",
-        (kind, len(entries), note),
+        (kind, len(computations), note),
     )
     version_id = int(cur.lastrowid)
     conn.executemany(
@@ -120,11 +173,87 @@ def create_version(
                 frac.numerator,
                 frac.denominator,
             )
-            for paper_id, inst_map in entries.items()
-            for inst, frac in sorted(inst_map.items())
+            for paper_id, comp in computations.items()
+            for inst, frac in sorted(comp.totals.items())
         ],
     )
+    write_paper_basis(conn, version_id, computations)
     return version_id
+
+
+def write_paper_basis(
+    conn: sqlite3.Connection,
+    version_id: int,
+    computations: dict[str, PaperComputation],
+) -> None:
+    """把一批论文本次核算的依据写入指定版本（调用方负责事务）。"""
+    raw_rows: list[tuple] = []
+    share_rows: list[tuple] = []
+    for paper_id, comp in computations.items():
+        for author_id, raw, std in comp.author_raws:
+            raw_rows.append(
+                (
+                    version_id,
+                    paper_id,
+                    author_id,
+                    raw,
+                    std,
+                    len(comp.author_insts[author_id]),
+                )
+            )
+        for (author_id, std), frac in comp.shares.items():
+            share_rows.append(
+                (
+                    version_id,
+                    paper_id,
+                    author_id,
+                    std,
+                    frac.numerator,
+                    frac.denominator,
+                )
+            )
+    conn.executemany(
+        "INSERT INTO paper_basis_raws(version_id, paper_id, author_id, inst_raw, "
+        "inst_std, author_inst_count) VALUES (?, ?, ?, ?, ?, ?)",
+        raw_rows,
+    )
+    conn.executemany(
+        "INSERT INTO paper_basis_shares(version_id, paper_id, author_id, inst_std, "
+        "numerator, denominator) VALUES (?, ?, ?, ?, ?, ?)",
+        share_rows,
+    )
+
+
+def carry_paper_basis(
+    conn: sqlite3.Connection,
+    old_version_id: int,
+    new_version_id: int,
+    paper_ids: Iterable[str],
+) -> int:
+    """增量版本沿用上一版的依据（未重算论文），原样复制到新版本。
+
+    只按论文号点查复制，不重读现行题录与别名，也不扫描整版。
+    返回复制的依据份额条目数（供响应与测试核对）。调用方负责事务。
+    """
+    ids = list(paper_ids)
+    if not ids:
+        return 0
+    placeholders = ",".join("?" * len(ids))
+    conn.execute(
+        f"INSERT INTO paper_basis_raws(version_id, paper_id, author_id, inst_raw, "
+        f"inst_std, author_inst_count) "
+        f"SELECT ?, paper_id, author_id, inst_raw, inst_std, author_inst_count "
+        f"FROM paper_basis_raws WHERE version_id=? AND paper_id IN ({placeholders})",
+        [new_version_id, old_version_id, *ids],
+    )
+    cur = conn.execute(
+        f"INSERT INTO paper_basis_shares(version_id, paper_id, author_id, inst_std, "
+        f"numerator, denominator) "
+        f"SELECT ?, paper_id, author_id, inst_std, numerator, denominator "
+        f"FROM paper_basis_shares WHERE version_id=? AND paper_id IN ({placeholders})",
+        [new_version_id, old_version_id, *ids],
+    )
+    return int(cur.rowcount)
 
 
 def publish_version(conn: sqlite3.Connection, version_id: int) -> None:
@@ -143,15 +272,15 @@ def full_recompute(
     alias_map = load_alias_map(conn)
     papers = load_paper_triples(conn)
     paper_years = load_paper_years(conn)
-    entries = {
-        paper_id: calculate_paper(paper_id, triples, alias_map)
+    computations = {
+        paper_id: compute_paper(paper_id, triples, alias_map)
         for paper_id, triples in papers.items()
     }
     old = conn.execute(
         "SELECT value FROM meta WHERE key='current_version'"
     ).fetchone()
     old_id = int(old["value"]) if old else None
-    new_id = create_version(conn, "full", note, entries, paper_years)
+    new_id = create_version(conn, "full", note, computations, paper_years)
     publish_version(conn, new_id)
-    entry_count = sum(len(m) for m in entries.values())
+    entry_count = sum(len(c.totals) for c in computations.values())
     return new_id, entry_count

@@ -67,7 +67,21 @@ cat /tmp/batch_conflict.json | pretty
 section "11. 退回后再查年报，结果与第 7 步一致，证明整批未落库"
 curl -sS "${BASE}/reports/year/${YEAR}" | pretty
 
+section "12. 核算依据对照（同篇 P2，更正前 v${OLD_VERSION} vs 更正后 v${NEW_VERSION}）"
+echo "---- 12a. 更正前依据：逐作者机构原名 -> 当时归并机构 + 去重后精确份额 ----"
+curl -sS "${BASE}/versions/${OLD_VERSION}/papers/P2/basis" | pretty
+echo "---- 12b. 更正后依据：首都儿研所当时已归到北京大学，B 的去重机构数 3 -> 2 ----"
+curl -sS "${BASE}/versions/${NEW_VERSION}/papers/P2/basis" | pretty
+
+section "13. 未留依据即无法追溯（不存在的论文号 -> HTTP 404）"
+curl -sS -o /tmp/no_basis.json -w 'HTTP %{http_code}\n' \
+  "${BASE}/versions/${NEW_VERSION}/papers/NO-SUCH-PAPER/basis"
+cat /tmp/no_basis.json | pretty
+
 echo
 echo "演示完成。预期差异（2024 年报）："
 echo "  更正前: 清华大学=1, 北京大学=2/3, 首都儿研所=1/6, 合作实验室=1/6"
 echo "  更正后: 清华大学=1, 北京大学=3/4, 合作实验室=1/4（首都儿研所被归并消失）"
+echo "依据接口 /versions/{版号}/papers/{论文号}/basis："
+echo "  逐作者列出机构原名与当时归并机构；作者份额按机构加总与同版该论文份额一致；"
+echo "  历史依据随版冻结，不随以后导入或更正而改变。"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
@@ -17,11 +18,16 @@ from .models import (
     AliasIn,
     BatchCorrectRequest,
     BatchCorrectResponse,
+    BasisAuthor,
+    BasisInstitutionTotal,
+    BasisRawInstitution,
+    BasisShare,
     ImportAliasesRequest,
     ImportAliasesResponse,
     ImportRecordsRequest,
     ImportRecordsResponse,
     InstitutionShare,
+    PaperBasisResponse,
     PaperShare,
     PaperSharesResponse,
     RecomputeResponse,
@@ -112,10 +118,18 @@ def recompute(
     note: str = "full recompute",
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> RecomputeResponse:
-    """全量重算：重读全部题录与别名，生成新版本并整表换新。"""
+    """全量重算：重读全部题录与别名，生成新版本并整表换新。
+
+    份额与每篇论文的核算依据在同一事务内随版保存；写入失败整体回滚，
+    新版本不生效。
+    """
     old_id = current_version_id(conn)
     try:
         new_id, entry_count = accounting.full_recompute(conn, note=note)
+        basis_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM paper_basis_shares WHERE version_id=?",
+            (new_id,),
+        ).fetchone()["c"]
         conn.commit()
     except Exception:
         conn.rollback()
@@ -128,6 +142,7 @@ def recompute(
             "SELECT paper_count FROM versions WHERE version_id=?", (new_id,)
         ).fetchone()["paper_count"],
         share_entry_count=entry_count,
+        basis_entry_count=basis_count,
     )
 
 
@@ -178,6 +193,7 @@ def batch_correct_aliases(
                 affected_papers=[],
                 recalculated_paper_count=0,
                 share_entries_rewritten=0,
+                basis_entries_written=0,
             )
 
         changed_raws = [c.inst_raw for c in changed]
@@ -208,6 +224,7 @@ def batch_correct_aliases(
                 affected_papers=[],
                 recalculated_paper_count=0,
                 share_entries_rewritten=0,
+                basis_entries_written=0,
             )
 
         # 4) 取旧版本中受影响论文的年份（新版本条目沿用，避免查年报重读题录）
@@ -225,12 +242,13 @@ def batch_correct_aliases(
             [(c.inst_raw, c.inst_std) for c in changed],
         )
 
-        # 6) 只重算受影响论文上的所有机构
+        # 6) 只重算受影响论文上的所有机构，同时产出这些论文本次核算的依据。
+        #    即使重算后份额未变，也要按这次核算重新保存依据。
         alias_map = accounting.load_alias_map(conn)
         triples = accounting.load_paper_triples(conn, affected)
-        new_entries: dict[str, dict[str, Fraction]] = {}
+        computations: dict[str, accounting.PaperComputation] = {}
         for paper_id in affected:
-            new_entries[paper_id] = accounting.calculate_paper(
+            computations[paper_id] = accounting.compute_paper(
                 paper_id, triples.get(paper_id, []), alias_map
             )
 
@@ -268,13 +286,33 @@ def batch_correct_aliases(
                     frac.numerator,
                     frac.denominator,
                 )
-                for paper_id, inst_map in new_entries.items()
-                for inst, frac in sorted(inst_map.items())
+                for paper_id, comp in computations.items()
+                for inst, frac in sorted(comp.totals.items())
             ],
         )
-        rewritten = sum(len(m) for m in new_entries.values())
+        rewritten = sum(len(c.totals) for c in computations.values())
 
-        # 8) 原子切换：同一事务内更新 current_version
+        # 7b) 依据同步随版保存：受影响论文按本次核算写入新依据；
+        #     其他论文沿用上一版依据（原样复制，不重读题录与别名）。
+        accounting.write_paper_basis(conn, new_vid, computations)
+        affected_set = set(affected)
+        unaffected_papers = [
+            r["paper_id"]
+            for r in conn.execute(
+                "SELECT DISTINCT paper_id FROM share_entries WHERE version_id=? "
+                "ORDER BY paper_id",
+                (old_vid,),
+            )
+            if r["paper_id"] not in affected_set
+        ]
+        accounting.carry_paper_basis(conn, old_vid, new_vid, unaffected_papers)
+        basis_written = conn.execute(
+            "SELECT COUNT(*) AS c FROM paper_basis_shares WHERE version_id=?",
+            (new_vid,),
+        ).fetchone()["c"]
+
+        # 8) 原子切换：同一事务内更新 current_version。
+        #    以上任一步骤失败都会整体回滚：别名更正、依据与年报发布均不生效。
         accounting.publish_version(conn, new_vid)
         conn.commit()
     except Exception:
@@ -289,6 +327,7 @@ def batch_correct_aliases(
         affected_papers=affected,
         recalculated_paper_count=len(affected),
         share_entries_rewritten=rewritten,
+        basis_entries_written=basis_written,
     )
 
 
@@ -391,6 +430,109 @@ def paper_shares(
             )
             for r in rows
         ],
+    )
+
+
+@app.get(
+    "/versions/{version_id}/papers/{paper_id}/basis",
+    response_model=PaperBasisResponse,
+    tags=["查询"],
+)
+def paper_basis(
+    version_id: int,
+    paper_id: str,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> PaperBasisResponse:
+    """查指定年报版本下某篇论文“当时是怎么分的”核算依据。
+
+    返回：
+    - 逐作者的机构原名，以及每个原名在该版本核算当时归并到的机构；
+    - 归并去重后，该作者对每个机构的精确份额；
+    - 作者份额按机构加总的结果（与同版该论文的份额表结果一致）。
+
+    依据是核算当时随版冻结的快照：本接口只读 paper_basis_* 依据表
+    （外加 share_entries 一次主键点查取年份），不重读现行题录与别名，
+    也不扫描整个版本。该论文在此版本没有留下依据时返回 404，即无法追溯。
+    """
+    _load_version(conn, version_id)
+
+    raw_rows = conn.execute(
+        "SELECT author_id, inst_raw, inst_std, author_inst_count "
+        "FROM paper_basis_raws WHERE version_id=? AND paper_id=? "
+        "ORDER BY author_id, inst_raw",
+        (version_id, paper_id),
+    ).fetchall()
+    if not raw_rows:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"论文 {paper_id} 在版本 {version_id} 没有留存核算依据，"
+                "无法追溯（依据随该版核算保存，历史依据不随以后导入或更正而改变）"
+            ),
+        )
+
+    share_rows = conn.execute(
+        "SELECT author_id, inst_std, numerator, denominator "
+        "FROM paper_basis_shares WHERE version_id=? AND paper_id=? "
+        "ORDER BY author_id, inst_std",
+        (version_id, paper_id),
+    ).fetchall()
+
+    year_row = conn.execute(
+        "SELECT year FROM share_entries WHERE version_id=? AND paper_id=? LIMIT 1",
+        (version_id, paper_id),
+    ).fetchone()
+
+    raws_by_author: dict[str, list[BasisRawInstitution]] = defaultdict(list)
+    count_by_author: dict[str, int] = {}
+    for r in raw_rows:
+        raws_by_author[r["author_id"]].append(
+            BasisRawInstitution(inst_raw=r["inst_raw"], inst_std=r["inst_std"])
+        )
+        count_by_author[r["author_id"]] = r["author_inst_count"]
+
+    shares_by_author: dict[str, list[BasisShare]] = defaultdict(list)
+    totals: dict[str, Fraction] = {}
+    for r in share_rows:
+        frac = Fraction(r["numerator"], r["denominator"])
+        shares_by_author[r["author_id"]].append(
+            BasisShare(
+                author_id=r["author_id"],
+                inst_std=r["inst_std"],
+                numerator=r["numerator"],
+                denominator=r["denominator"],
+                share=_frac_str(frac),
+                decimal=_frac_to_decimal(frac),
+            )
+        )
+        totals[r["inst_std"]] = totals.get(r["inst_std"], Fraction(0)) + frac
+
+    authors = [
+        BasisAuthor(
+            author_id=author_id,
+            author_inst_count=count_by_author[author_id],
+            raw_institutions=raws_by_author[author_id],
+            shares=shares_by_author.get(author_id, []),
+        )
+        for author_id in sorted(count_by_author)
+    ]
+    institution_totals = [
+        BasisInstitutionTotal(
+            inst_std=inst,
+            numerator=frac.numerator,
+            denominator=frac.denominator,
+            share=_frac_str(frac),
+            decimal=_frac_to_decimal(frac),
+        )
+        for inst, frac in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    return PaperBasisResponse(
+        version_id=version_id,
+        paper_id=paper_id,
+        year=year_row["year"] if year_row else None,
+        author_count=len(authors),
+        authors=authors,
+        institution_totals=institution_totals,
     )
 
 

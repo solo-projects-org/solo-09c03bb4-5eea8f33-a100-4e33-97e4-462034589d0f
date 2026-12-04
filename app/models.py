@@ -55,6 +55,7 @@ class BatchCorrectResponse(BaseModel):
     affected_papers: list[str]
     recalculated_paper_count: int
     share_entries_rewritten: int
+    basis_entries_written: int = 0
 
 
 class RecomputeResponse(BaseModel):
@@ -63,6 +64,7 @@ class RecomputeResponse(BaseModel):
     new_version_id: int
     paper_count: int
     share_entry_count: int
+    basis_entry_count: int = 0
 
 
 class InstitutionShare(BaseModel):
@@ -106,3 +108,47 @@ class VersionOut(BaseModel):
     paper_count: int
     note: str
     is_current: bool
+
+
+class BasisRawInstitution(BaseModel):
+    """机构原名及其在该版本核算当时归并到的机构。"""
+
+    inst_raw: str
+    inst_std: str
+
+
+class BasisAuthor(BaseModel):
+    """逐作者的核算依据：原名 -> 归并机构，以及去重后各机构的精确份额。"""
+
+    author_id: str
+    author_inst_count: int
+    raw_institutions: list[BasisRawInstitution]
+    shares: list["BasisShare"]
+
+
+class BasisShare(BaseModel):
+    author_id: str
+    inst_std: str
+    numerator: int
+    denominator: int
+    share: str
+    decimal: str
+
+
+class BasisInstitutionTotal(BaseModel):
+    """作者份额按机构加总后的结果（须与同版该论文 share_entries 一致）。"""
+
+    inst_std: str
+    numerator: int
+    denominator: int
+    share: str
+    decimal: str
+
+
+class PaperBasisResponse(BaseModel):
+    version_id: int
+    paper_id: str
+    year: int | None
+    author_count: int
+    authors: list[BasisAuthor]
+    institution_totals: list[BasisInstitutionTotal]
